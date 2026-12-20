@@ -1,0 +1,12 @@
+# local MSVC build output
+dll/build_local/
+dll/*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+# crash dumps / logs
+*.dmp
+WoWTranslate_debug.log
+RtScan_sites.txt
+__pycache__/

@@ -1,0 +1,105 @@
+; WoWTranslate configuration for the 1.14.2 Classic Era client
+; Copy this file to WoWTranslate.ini next to WoWTranslate.dll and edit.
+; The [Addresses] section is REQUIRED before the DLL can install the
+; bridge;
+; [provider]/[custom] can also be set in game with /wt commands.
+
+[Addresses]
+; RVAs (offsets from the image base 0x140000000 of WowClassic.exe) of the
+; client functions the DLL needs. RtScan v4.1 fills all 14 of them
+; automatically from the RUNNING client (just run RtScan.exe with the game
+; open) - the 11 lua_* helpers come from the call sites of natives whose
+; Lua 5.1 source is known (tonumber, tostring, select, IsAddOnLoaded,
+; GetBuildInfo), and the 3 bridge entries (lua_pushcclosure, lua_setfield,
+; lua_state_ptr) come from the registration-loop witness (-10002/
+; LUA_GLOBALSINDEX staging). No Ghidra work needed. PORTING_NOTES.md section 3 has the details
+; and the manual fallback.
+; Values accept 0x-prefixed hex or decimal. A missing/zero entry disables
+; the Lua hook entirely (the addon then reports the DLL as unavailable).
+;
+; lua_tolstring is the client's real 3-argument function
+;   lua_tolstring(lua_State*, int idx, size_t* len)
+; (the 2-arg lua_tostring only exists as a #define in Lua headers). The DLL
+; calls it with nullptr for len. The legacy key name lua_tostring is still
+; accepted when reading the ini.
+;
+; Verified on a live 1.14.2 Classic Era client (dump taken 2025-12, SHA-256
+; of the dump 1D9FCACFFF5D46BB4B94AA2DC939FA93F8FD8A00B19BB978619AA05315028EE7);
+; RtScan v3 resolves all 11 with multi-witness consensus:
+;
+;   GetBuildInfo    = 0x15c3910   (in-game FrameXML registration)
+;   lua_pushstring  = 0x58fc10    (witness: GetBuildInfo)
+;   lua_pushnumber  = 0x58fbf0    (witnesses: tonumber, GetBuildInfo)
+;   lua_pushboolean = 0x58f940    (witness: IsAddOnLoaded)
+;   lua_pushnil     = 0x58fbd0    (witness: tonumber)
+;   lua_tolstring   = 0x590920    (witnesses: select, IsAddOnLoaded)
+;   lua_tonumber    = 0x5909c0    (witnesses: tonumber, IsAddOnLoaded)
+;   lua_toboolean   = 0x590840    (witness: tostring)
+;   lua_gettop      = 0x58f200    (witness: select)
+;   lua_isnumber    = 0x58f500    (witnesses: tonumber, IsAddOnLoaded)
+;   lua_isstring    = 0x58f530    (witness: IsAddOnLoaded)
+;
+; The reference build this project originally tracked:
+;   SHA-256 43f407c791568c74a22aa8a0d542f92b54502057fb63a9b3f5f873f4be175f44
+;   (WowClassic.exe, Classic 1.14.2, built 2022-03-04 00:49:09 UTC)
+; Any other 1.14.x rebuild needs fresh numbers (run RtScan again).
+
+GetBuildInfo    = 0
+lua_pushstring  = 0
+lua_pushnumber  = 0
+lua_pushboolean = 0
+lua_pushnil     = 0
+lua_tolstring   = 0
+lua_tonumber    = 0
+lua_toboolean   = 0
+lua_gettop      = 0
+lua_isnumber    = 0
+lua_isstring    = 0
+lua_pushcclosure = 0
+lua_setfield     = 0
+lua_state_ptr    = 0
+
+[provider]
+; one of: google_free (no key needed, default), custom
+type = google_free
+
+; Optional. Only used when type = google_free. Leave blank for the auto fallback
+; chain (gtx -> tw-ob -> dict-chrome-ex -> edge-translate); set to one of those
+; four names to pin the client to exactly that backend, no fallback. Same effect
+; as running e.g. "/wt provider tw-ob" in-game.
+backend =
+
+[Hook]
+; v0.18+ (only read by DLL v0.18 and later; harmless for older ones).
+;   observer - DEFAULT. The hardware-breakpoint hook counts traps and
+;              swallows them but NEVER modifies execution: the game runs
+;              100% vanilla. This is a diagnostic mode - the addon will
+;              report the DLL as unavailable because GetBuildInfo is never
+;              intercepted, but the debug log shows exactly what the hook
+;              does (first-trap witness line + telemetry every 2 seconds).
+;   active   - v0.17 behavior: traps redirect GetBuildInfo into the
+;              WoWTranslate detour and the addon works normally. Only flip
+;              this after the observer run confirmed the game is stable.
+mode = observer
+
+[custom]
+; any HTTPS JSON endpoint (e.g. a self-hosted proxy or LibreTranslate) that accepts
+; a POST body and returns a JSON response containing the translation.
+endpoint =
+
+; Sent as "<auth_scheme> <api_key>" in the "<auth_header>" request header, e.g.
+; "Authorization: Bearer sk-...". Leave api_key empty to send no auth header at all.
+; Set auth_scheme to "none" to send the raw api_key with no scheme prefix.
+api_key =
+auth_header = Authorization
+auth_scheme = Bearer
+
+; The JSON body sent with every request. {text}, {source}, and {target} are
+; substituted with the message, source language code, and target language code
+; (each already JSON-string-escaped for you — do not wrap them in extra quotes
+; beyond what's shown below).
+request_template = {"text":"{text}","source":"{source}","target":"{target}"}
+
+; Dotted/bracketed path into the JSON response where the translated string lives,
+; e.g. "translation", "data.translations[0].translatedText", "choices[0].message.content".
+response_path = translation

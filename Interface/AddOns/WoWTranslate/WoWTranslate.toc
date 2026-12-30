@@ -1,18 +1,18 @@
 ## Interface: 11402
 ## Title: WoWTranslate
-## Notes: Real-time chat translation for WoW 1.14.2 Classic Era
-## OptionalDeps: WIM
-## Version: 1.5-1142
-## Author: belthazor, WoWTranslateTeam
-## SavedVariables: WoWTranslateDB WoWTranslateCache WoWTranslateDebugLog
+## Notes: Chinese <-> English chat translation through the WoWTranslate DLL
+## Version: 3.5.23
+## Author: WoWTranslateTeam
+## SavedVariables: WoWTranslateDB
 
-WoWTranslate_Compat.lua
-WoWTranslate_Glossary.lua
-WoWTranslate_OutGlossary.lua
-WoWTranslate_Cache.lua
-WoWTranslate_API.lua
-WoWTranslate_Config.lua
-WoWTranslate_Minimap.lua
-WoWTranslate_OutgoingToggle.lua
-WoWTranslate.lua
-Bindings.xml
+Core.lua
+Channel.lua
+Engine.lua
+Names.lua
+Tooltip.lua
+Social.lua
+OutButton.lua
+Minimap.lua
+Config.lua
+ChatFont.xml
+ChatFont.lua

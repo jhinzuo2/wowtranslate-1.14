@@ -11,5 +11,5 @@ std::vector<std::string> SplitString(const std::string& str, char delimiter);
 std::string TrimString(const std::string& str);
 
 // Memory utility functions
-bool IsValidMemoryAddress(void* addr);
+bool IsValidMemoryAddress(const void* addr);
 void* SafeGetProcAddress(HMODULE hModule, const char* procName);

@@ -159,6 +159,8 @@ private:
     TranslationResult TranslateWithGoogleSingleClient(const std::string& clientId,
                                                        const std::string& text, std::string& result,
                                                        const std::string& sourceLang, const std::string& targetLang);
+    TranslationResult TranslateWithMyMemory(const std::string& text, std::string& result,
+                                            const std::string& sourceLang, const std::string& targetLang);
     TranslationResult TranslateWithDictChromeEx(const std::string& text, std::string& result,
                                                 const std::string& sourceLang, const std::string& targetLang);
     TranslationResult TranslateWithEdgeTranslate(const std::string& text, std::string& result,

@@ -1,12 +1,8 @@
-# local MSVC build output
-dll/build_local/
-dll/*.obj
-*.pdb
-*.ilk
-*.exp
-*.lib
-# crash dumps / logs
-*.dmp
+# Local config may contain API keys - never commit it.
+# (WoWTranslate.ini is still tracked for its [Addresses] table; if you
+# put a real key in [custom], keep that copy out of git.)
 WoWTranslate_debug.log
-RtScan_sites.txt
-__pycache__/
+*.pdb
+dll/build/
+dll/build_local/
+dll/build_zig/

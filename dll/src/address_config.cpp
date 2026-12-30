@@ -9,6 +9,8 @@
 #include <vector>
 #include <fstream>
 #include <cstdint>
+#include <cerrno>
+#include <cstdlib>
 
 #include "../include/address_config.h"
 #include "../include/logging.h"
@@ -19,10 +21,20 @@ using namespace std;
 // Parses "value" as an RVA: 0x-prefixed hex, plain hex, or decimal.
 // Returns 0 when the string is absent/empty/unparseable (treated as unset).
 static uint64_t ParseRva(const string& raw) {
-    if (raw.empty()) {
+    if (raw.empty() || raw[0] == '-' || raw[0] == '+') {
         return 0;
     }
-    return strtoull(raw.c_str(), nullptr, 0);
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long v = strtoull(raw.c_str(), &end, 0);
+    // Reject trailing garbage ("0x58f970junk"), plain hex without 0x
+    // ("58f970" would parse as decimal 58), overflow, and values that
+    // cannot be an RVA in this client (also catches absolute VAs).
+    if (errno != 0 || end == raw.c_str() || *end != '\0' ||
+        v == 0 || v > 0x40000000ULL) {
+        return 0;
+    }
+    return static_cast<uint64_t>(v);
 }
 
 bool LoadAddressesFromIni(const string& iniPathIn, ClientAddressTable& out) {
@@ -121,9 +133,13 @@ bool LoadAddressesFromIni(const string& iniPathIn, ClientAddressTable& out) {
 }
 
 bool AddressTableComplete(const ClientAddressTable& t) {
+    // All 14 entries. The old version omitted luaPushCclosure,
+    // luaSetfield and luaStatePtr, so a partial ini passed validation
+    // and the DLL probed/dereferenced base+0.
     return t.getBuildInfo && t.luaPushString && t.luaPushNumber && t.luaPushBoolean
         && t.luaPushNil && t.luaToString && t.luaToNumber && t.luaToBoolean
-        && t.luaGetTop && t.luaIsNumber && t.luaIsString;
+        && t.luaGetTop && t.luaIsNumber && t.luaIsString
+        && t.luaPushCclosure && t.luaSetfield && t.luaStatePtr;
 }
 
 string AddressTableMissingReport(const ClientAddressTable& t) {
@@ -139,6 +155,9 @@ string AddressTableMissingReport(const ClientAddressTable& t) {
     if (!t.luaGetTop)       missing.push_back("lua_gettop");
     if (!t.luaIsNumber)     missing.push_back("lua_isnumber");
     if (!t.luaIsString)     missing.push_back("lua_isstring");
+    if (!t.luaPushCclosure) missing.push_back("lua_pushcclosure");
+    if (!t.luaSetfield)     missing.push_back("lua_setfield");
+    if (!t.luaStatePtr)     missing.push_back("lua_state_ptr");
     if (missing.empty()) {
         return "all present";
     }

@@ -15,19 +15,11 @@ using namespace std;
 string GetCurrentTimestamp() {
     time_t now = time(0);
     tm timeinfo;
-#ifdef _MSC_VER
-    localtime_s(&timeinfo, &now);
-#else
-    // Portable path for the mingw/clang cross build (and every non-MSVC
-    // toolchain): plain localtime, which cannot fault and only returns null
-    // on a clock error.
-    tm* res = localtime(&now);
-    if (res) {
-        timeinfo = *res;
-    } else {
+    // localtime_s is available in MSVC and mingw CRTs alike; plain
+    // localtime() is not thread-safe and this runs on several threads.
+    if (localtime_s(&timeinfo, &now) != 0) {
         timeinfo = tm();
     }
-#endif
 
     ostringstream oss;
     oss << put_time(&timeinfo, "%Y-%m-%d %H:%M:%S");
@@ -35,22 +27,29 @@ string GetCurrentTimestamp() {
 }
 
 string GetDllPath() {
-    char path[MAX_PATH];
     HMODULE hModule = nullptr;
-
-    // Get handle to this DLL
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                          GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          (LPCSTR)&GetDllPath, &hModule) == 0) {
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&GetDllPath),
+                           &hModule) == 0) {
         return "";
     }
-
-    // Get the full path
-    if (GetModuleFileNameA(hModule, path, MAX_PATH) == 0) {
+    // Wide path + UTF-8 conversion: the ANSI version mangled non-ASCII
+    // install paths and truncated at MAX_PATH, so the ini/log next to
+    // the DLL silently weren't found for those users.
+    wchar_t path[32768];
+    DWORD n = GetModuleFileNameW(hModule, path,
+                                 static_cast<DWORD>(sizeof(path) / sizeof(path[0])));
+    if (n == 0 || n >= sizeof(path) / sizeof(path[0])) {
         return "";
     }
-
-    return string(path);
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, path, -1,
+                                    nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return "";
+    string out(static_cast<size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path, -1, &out[0], bytes,
+                        nullptr, nullptr);
+    return out;
 }
 
 vector<string> SplitString(const string& str, char delimiter) {
@@ -75,7 +74,7 @@ string TrimString(const string& str) {
     return str.substr(start, end - start + 1);
 }
 
-bool IsValidMemoryAddress(void* addr) {
+bool IsValidMemoryAddress(const void* addr) {
     if (addr == nullptr) {
         return false;
     }
@@ -85,9 +84,17 @@ bool IsValidMemoryAddress(void* addr) {
         return false;
     }
 
-    return (mbi.State == MEM_COMMIT) &&
-           (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                          PAGE_READONLY | PAGE_READWRITE));
+    if (mbi.State != MEM_COMMIT) return false;
+    // Guard pages fault on access (that's their job - stack growth);
+    // treating one as "valid" and then reading it is a crash. Same for
+    // PAGE_NOACCESS. Note this is still a point-in-time check (TOCTOU):
+    // it filters obviously-wrong pointers, it cannot make dereferencing
+    // foreign memory safe.
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+    return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY |
+                           PAGE_READONLY | PAGE_READWRITE |
+                           PAGE_WRITECOPY)) != 0;
 }
 
 void* SafeGetProcAddress(HMODULE hModule, const char* procName) {
@@ -95,9 +102,9 @@ void* SafeGetProcAddress(HMODULE hModule, const char* procName) {
         return nullptr;
     }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__clang__)
     __try {
-        return GetProcAddress(hModule, procName);
+        return reinterpret_cast<void*>(GetProcAddress(hModule, procName));
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }

@@ -368,7 +368,7 @@ bool TranslationClient::ConfigureGoogleFree(const string& forcedBackend) {
 }
 
 vector<string> TranslationClient::GetFreeBackendNames() {
-    return { "gtx", "tw-ob", "dict-chrome-ex", "edge-translate" };
+    return { "gtx", "tw-ob", "dict-chrome-ex", "mymemory", "edge-translate" };
 }
 
 string TranslationClient::GetFreeBackendName() const {
@@ -835,8 +835,6 @@ string TranslationClient::ParseGoogleFreeResponse(const string& json) {
     if (pos == string::npos) return "";
     pos += 3; // now at opening " of first translated segment
 
-    // Upper bound: the ]] that closes the outer sentence array
-    size_t sentencesEnd = json.find("]]", pos);
 
     while (pos < json.size()) {
         if (json[pos] != '"') break;
@@ -873,11 +871,29 @@ string TranslationClient::ParseGoogleFreeResponse(const string& json) {
         result += segment;
         if (pos < json.size()) pos++; // skip closing "
 
-        // Find next inner array: ,["  within the sentence array bounds
-        size_t nextInner = json.find(",[\"", pos);
-        if (nextInner == string::npos ||
-            (sentencesEnd != string::npos && nextInner > sentencesEnd)) break;
-        pos = nextInner + 2; // point at the opening " of next segment
+        // Find next segment: ],[" outside any string. The old code
+        // bounded the search by the first "]]", which is the END OF
+        // THE FIRST SEGMENT, so multi-sentence messages (enchant spam
+        // with periods) were truncated to their first sentence.
+        size_t nextInner = string::npos;
+        bool inString = false;
+        for (size_t i = pos; i + 3 < json.size(); i++) {
+            char c = json[i];
+            if (inString) {
+                if (c == '\\') i++;
+                else if (c == '"') inString = false;
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == ']' && json[i + 1] == ',' &&
+                       json[i + 2] == '[' && json[i + 3] == '"') {
+                nextInner = i;
+                break;
+            } else if (c == ']' && json[i + 1] == ']') {
+                break; // outer sentence array closed
+            }
+        }
+        if (nextInner == string::npos) break;
+        pos = nextInner + 3; // point at the opening " of next segment
     }
 
     return result;
@@ -902,7 +918,11 @@ TranslationResult TranslationClient::TranslateWithGoogleFree(const string& text,
         {"gtx",            &TranslationClient::TranslateWithGtx},
         {"tw-ob",          &TranslationClient::TranslateWithTwOb},
         {"dict-chrome-ex", &TranslationClient::TranslateWithDictChromeEx},
-        {"edge-translate", &TranslationClient::TranslateWithEdgeTranslate},
+        {"mymemory",       &TranslationClient::TranslateWithMyMemory},
+        // edge-translate stays pinnable but is out of the auto chain:
+        // edge.microsoft.com/translate/auth returns 404 since 2026, so
+        // every auto request would burn a round trip on dead auth.
+        // {"edge-translate", &TranslationClient::TranslateWithEdgeTranslate},
     };
     static const size_t backendCount = sizeof(backends) / sizeof(backends[0]);
 
@@ -912,6 +932,10 @@ TranslationResult TranslationClient::TranslateWithGoogleFree(const string& text,
         pinned = forcedFreeBackend;
     }
 
+    if (pinned == "edge-translate") {
+        result.clear();
+        return TranslateWithEdgeTranslate(text, result, sourceLang, targetLang);
+    }
     if (!pinned.empty()) {
         for (size_t i = 0; i < backendCount; ++i) {
             if (pinned == backends[i].name) {
@@ -1064,6 +1088,56 @@ TranslationResult TranslationClient::TranslateWithDictChromeEx(const string& tex
         return TranslationResult::API_ERROR;
     } catch (const exception& e) {
         result = string("failed to parse dict-chrome-ex response: ") + e.what();
+        SetLastError(result);
+        return TranslationResult::API_ERROR;
+    }
+}
+
+
+// api.mymemory.translated.net/get?q=...&langpair=zh|en - documented free
+// API, no key (anonymous quota ~5k chars/day, 500 bytes/request). Errors
+// come back as HTTP 200 with responseStatus != 200, so check both.
+TranslationResult TranslationClient::TranslateWithMyMemory(const string& text, string& result,
+                                                           const string& sourceLang, const string& targetLang) {
+    string sl = sourceLang == "zh" ? "zh-CN" : sourceLang;
+    string tl = targetLang == "zh" ? "zh-CN" : targetLang;
+    string path = "/get?q=" + UrlEncode(text) + "&langpair=" + sl + "|" + tl;
+    vector<pair<string, string>> headers = {
+        {"Accept", "application/json"},
+        {"Accept-Language", "en-US,en;q=0.9"}
+    };
+    long statusCodeLong = 0;
+    string error;
+    string response = CurlHttpsGet("api.mymemory.translated.net", 443, path,
+                                   headers, statusCodeLong, error);
+    DWORD statusCode = static_cast<DWORD>(statusCodeLong);
+    SetLastHttpStatus(statusCode);
+    if (statusCode == 0) {
+        result = error.empty() ? "network error" : error;
+        SetLastError(result);
+        return TranslationResult::NETWORK_ERROR;
+    }
+    if (statusCode == 429) return TranslationResult::RATE_LIMITED;
+    try {
+        json parsed = json::parse(response);
+        int responseStatus = parsed.value("responseStatus", 0);
+        if (responseStatus == 429) return TranslationResult::RATE_LIMITED;
+        if (responseStatus != 200) {
+            result = "mymemory status " + to_string(responseStatus) + ": "
+                   + parsed.value("responseDetails", string());
+            SetLastError(result);
+            return TranslationResult::API_ERROR;
+        }
+        result = TrimCopy(parsed["responseData"].value("translatedText", string()));
+        if (result.empty()) {
+            result = "empty translation from mymemory";
+            SetLastError(result);
+            return TranslationResult::API_ERROR;
+        }
+        SetLastError("");
+        return TranslationResult::SUCCESS;
+    } catch (const exception& e) {
+        result = string("failed to parse mymemory response: ") + e.what();
         SetLastError(result);
         return TranslationResult::API_ERROR;
     }

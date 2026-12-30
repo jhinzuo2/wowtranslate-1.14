@@ -23,7 +23,8 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
-#include <csetjmp>
+#include <fstream>
+#include <cstdio>
 
 #include "../include/address_config.h"
 #include "../include/lua_interface.h"
@@ -79,6 +80,10 @@ ClientAddressTable g_addresses = {
 
 typedef void (*LUA_PUSHCCLOSURE)(void* L, int (*fn)(void*), int n);
 typedef void (*LUA_SETFIELD)(void* L, int idx, const char* k);
+typedef void (*LUA_GETFIELD)(void* L, int idx, const char* k);
+// lua_getfield, verified by disassembly 2026-12-20 (index2adr + strlen +
+// luaS_new + luaV_gettable + top+=0x18). Resolved in Initialize.
+static LUA_GETFIELD p_lua_getfield = nullptr;
 static LUA_PUSHCCLOSURE p_lua_pushcclosure = nullptr;
 static LUA_SETFIELD     p_lua_setfield     = nullptr;
 // Address OF the client's .data qword that holds the lua_State*.
@@ -173,7 +178,8 @@ static void PushConfigureResult(void* L, bool ok, const string& fallbackError) {
 //   ("WoWTranslate", "list_free_backends") -> pipe-delimited backend ids
 //   ("WoWTranslate", "last_error") -> last provider error
 //   ("WoWTranslate", "translate_async", requestId, text, [sourceLang], [targetLang]) -> "ok" or "error|..."
-//   ("WoWTranslate", "poll") -> "requestId|translation|error" or ""
+//   ("WoWTranslate", "poll") -> "requestId|ok|translation" /
+//     "requestId|error|message" or ""
 //   ("WoWTranslate", "translate", text, [sourceLang], [targetLang]) -> translated text or "error|..."
 // Anything else — including every normal GetBuildInfo() call — falls through
 // to the original client function untouched.
@@ -207,13 +213,21 @@ int detoured_GetBuildInfo(void* L) {
                     string subcmd{ lua_tostring(L, 2) };
                     // PING - Check if DLL is loaded
                     if (subcmd == "ping") {
+                        // "pong" means the translator is actually ready,
+                        // not merely that the bridge exists - otherwise
+                        // the addon reports the DLL available while every
+                        // translation fails.
+                        if (!g_translator || !g_translator->IsInitialized()) {
+                            lua_pushstring(L, "error|translator not initialized");
+                            return 1;
+                        }
                         lua_pushstring(L, "pong");
                         LOG_DEBUG("Ping -> Pong");
                         return 1;
                     }
                     // VERSION - Get version string
                     else if (subcmd == "version") {
-                        lua_pushstring(L, "WoWTranslate v0.19.13-1142 x64 - hookless bridge, client-fn pushcclosure + heap closure patch, phase-B VM call gate");
+                        lua_pushstring(L, "WoWTranslate v0.24.0-1142 x64 - hookless bridge, SEH-guarded setup, no guessed-address probing");
                         return 1;
                     }
                     // STATUS - Get current status
@@ -329,7 +343,14 @@ int detoured_GetBuildInfo(void* L) {
                         }
                         string requestId, translation, error;
                         if (g_translator->PollResult(requestId, translation, error)) {
-                            string result = requestId + "|" + translation + "|" + error;
+                            // "id|ok|<translation>" / "id|error|<error>":
+                            // only the first two separators are structural,
+                            // so a translation containing '|' survives
+                            // intact (the old id|text|error format
+                            // truncated it at the first pipe).
+                            string result = error.empty()
+                                ? requestId + "|ok|" + translation
+                                : requestId + "|error|" + error;
                             lua_pushstring(L, result);
                             LOG_DEBUG("Poll returned: " + requestId);
                         } else {
@@ -638,195 +659,126 @@ static bool LooksLikeLuaState(void* L) {
     return false;
 }
 
-// The two registration calls. Every pointer involved was validated at init
-// (executable lua_pushcclosure/lua_setfield, valid lua_State* re-checked
-// per pass by LooksLikeLuaState), the arguments cannot error inside Lua
-// (plain string key, no metatable on the globals table), so the calls are
-// made directly - exactly how the rest of this DLL always called the
-// client's lua_* API. Runs on the MAIN thread.
-//
-// v0.19.5 crash postmortem (the live 2026-12-19 ERROR #132): the ini's
-// lua_pushcclosure RVA was a FALSE START 0x20 bytes inside the real function
-// (RtScan's fncensus/tableloop witnesses had voted for an interior label;
-// the gap enumerator had even flagged it). Calling it faulted at +0x4D on a
-// garbage operand and took the client down on the FIRST registration pass.
-// Two lessons are baked in below:
-//   1. the FIRST registration pass runs inside an SEH shield: a faulting
-//      candidate is logged and caught, not fatal;
-//   2. the candidate list is not one address but an ORDERED fallback chain:
-//      the ini value first, then the 16-aligned entries around it (the same
-//      structural window RtScan's gap enumerator scores), so a bad pick
-//      self-heals onto the real entry instead of leaving the bridge dead.
-// The probe happens on the INIT thread against a THROWAWAY key (never the
-// real "GetBuildInfo" global), and only a surviving candidate is used on
-// the main thread from then on.
-
-// The candidate chain for lua_pushcclosure, resolved at init:
-// [ini pick, then 16-aligned starts within +-0x100 of it, best-effort order]
-static void* g_pushcclosureChain[32] = {};
-static int   g_pushcclosureChainLen = 0;
-// true once a candidate survived the SEH probe on the init thread; only
-// then may the main-thread bridge pass run.
+// Exactly one candidate: the ini pick. We never call guessed addresses
+// (see the SEH guard note below); a wrong pick is a config error that
+// must be fixed in WoWTranslate.ini, not probed around at runtime.
+static void* g_pushcclosureFn = nullptr;
+static void* g_pushcclosureProbeFailedForL = nullptr;  // latch is per lua_State
+// true once the configured address passed the main-thread probe; only
+// then may registration run.
 static bool  g_pushcclosureValid = false;
 
-// v0.19.10: the VEH probe state (see VehProbeHandler below). The handler
-// is installed ONCE at init and stays for the DLL's life: every guarded
-// call sets g_vehProbeActive only around the call window, so ordinary
-// client faults outside our probes never touch it.
-static volatile LONG g_vehProbeActive  = 0;
-static volatile LONG g_vehProbeFaulted  = 0;
-static void*  g_vehProbeReturn = nullptr;   // (v0.19.12: unused - jmp_buf recovery replaced the ret gadget; kept for ABI calm)
-static PVOID  g_vehHandle = nullptr;
-static bool    g_vehInstalled = false;
-
-// SEH shield: run `body` and return false if it raises. MinGW/clang x64
-// supports MSVC SEH via _setjmp_seh-style vtables when built with SEH
-// enabled (llvm-mingw default for x64); C++ exceptions cannot catch AVs.
-#if defined(__SEH__) || defined(_MSC_VER)
-#define WWT_SEH_AVAILABLE 1
-#else
-#define WWT_SEH_AVAILABLE 0
-#endif
-
-// v0.19.10: the 20:49 field crash proved the SEH arm was compiled OUT
-// (llvm-mingw clang does NOT define __SEH__; __try does not even compile
-// - verified on the exact build toolchain), so the probe silently
-// degraded to IsExecutableAddress and handed the main thread the false
-// start 0x58f9f0. The crash address 0x58f9fd = pick+0xD reading
-// [rbx+0x28] with rbx=-1 confirms it: an internal worker (L in rbx,
-// never rcx), called with our L in rcx.
-// v0.19.12: the VEH-based safe-call probe. The 21:48 field run exposed the
-// flaw in the ret-gadget recovery of v0.19.10/11: on a fault INSIDE the
-// candidate, the impostor had already pushed registers (its prologue ran),
-// so RSP sat below the real return address; "RIP := ret" popped a saved
-// register value as the return address and detonated later in the probe
-// loop itself (the log's impossible "0 probed" was the corrupted frame).
-// The correct recovery is a longjmp back into the probe frame: the probe
-// saves a jmp_buf BEFORE the call, the handler flags the fault, and the
-// probe wrapper longjmps out with "returned 0" - the callee-saved state
-// (RSP and all non-volatile registers) is restored by the CRT, exactly as
-// an exception would. The client never sees the access violation, and
-// the probe thread's frame survives ANY depth of faulting callee.
-// Works on every x64 compiler (no __try - the 20:49 crash proved __try
-// does not compile on the llvm-mingw clang toolchain).
-static jmp_buf g_vehProbeJmp;
-static bool    g_vehProbeJmpValid = false;
-static void*   g_vehLastFaultRip = nullptr;   // captured by the handler for the probe log
-static DWORD   g_vehProbeOwnerTid = 0;        // v0.19.13: thread that armed the guard
-static DWORD   g_vehProbeFaultCode = 0;       // v0.19.13: code of the caught fault
-
-// v0.19.13: the 22:14:52 field crash was INT_DIVIDE_BY_ZERO - the client's
-// obfuscated anti-tamper abort (opaque-constant chain 0x108d-0x457-0xc36 == 0,
-// then div rcx with rcx = 0) - and the old filter only swallowed
-// STATUS_ACCESS_VIOLATION, so the trap sailed through to the game's own
-// handler and killed the process. The guarded window must now catch EVERY
-// fatal exception class a wrong candidate can raise. Deliberately NOT caught:
-// STATUS_BREAKPOINT / STATUS_SINGLE_STEP (the client's own debug machinery -
-// swallowing those would corrupt the client's internals).
-static bool IsFatalForProbe(DWORD code) {
-    switch (code) {
-        case STATUS_ACCESS_VIOLATION:           // 0xC0000005
-        case STATUS_IN_PAGE_ERROR:              // 0xC0000006
-        case STATUS_ILLEGAL_INSTRUCTION:        // 0xC000001D
-        case STATUS_INTEGER_DIVIDE_BY_ZERO:     // 0xC0000094  <- the trap class
-        case STATUS_FLOAT_DIVIDE_BY_ZERO:       // 0xC000008E
-        case STATUS_FLOAT_INVALID_OPERATION:    // 0xC0000090
-        case STATUS_FLOAT_OVERFLOW:             // 0xC0000091
-        case STATUS_FLOAT_UNDERFLOW:            // 0xC0000093
-        case STATUS_FLOAT_INEXACT_RESULT:       // 0xC0000095
-        case STATUS_PRIVILEGED_INSTRUCTION:     // 0xC0000096
-        case STATUS_STACK_OVERFLOW:             // 0xC00000FD
-        case STATUS_GUARD_PAGE_VIOLATION:       // 0x80000001
-            return true;
-    }
-    return false;
-}
-
-static LONG WINAPI VehProbeHandler(EXCEPTION_POINTERS* ep) {
-    // v0.19.13: only the thread that armed the guard may recover through the
-    // jmp_buf - a client fault on any OTHER thread while a probe window is
-    // open must continue to the client's own handlers untouched (the old
-    // code would have hijacked that thread into our setjmp frame).
-    if (g_vehProbeActive
-        && g_vehProbeJmpValid
-        && g_vehProbeOwnerTid == GetCurrentThreadId()
-        && IsFatalForProbe(ep->ExceptionRecord->ExceptionCode)) {
-        g_vehLastFaultRip = (void*)ep->ExceptionRecord->ExceptionAddress;
-        g_vehProbeFaultCode = ep->ExceptionRecord->ExceptionCode;
-        g_vehProbeJmpValid = false;
-        InterlockedExchange(&g_vehProbeFaulted, 1);
-        longjmp(g_vehProbeJmp, 1);   // never returns
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-// runs `fn(L, clientFn, 0)` guarded; false if it faulted.
+// ---------------------------------------------------------------------------
+// SEH guard for the three client calls the bridge makes during setup.
 //
-// v0.19.13: the second argument is now ALWAYS a client-native function
-// pointer (p_original_GetBuildInfo), never our detour. The 22:14:52 crash
-// proved the client's closure-creation path validates the function pointer
-// it is handed (the trap's rdi held the offending foreign pointer) - the
-// real closure patching happens afterwards, on the heap, where the client's
-// own registration code never looks. (The 2026-12-19 log line "called from
-// the probe with the detour pointer" class of crash is gone for good.)
+// History: v0.19.10-v0.19.13 recovered from faults in these calls with a
+// vectored exception handler that longjmp()ed back into the probe frame.
+// That is what crashed the client on 2026-12-20 (ERROR #132,
+// 0xC0000028 STATUS_BAD_STACK): on x64, longjmp is not a register
+// restore, it is RtlUnwindEx through every intermediate frame, and the
+// unwind could not walk back through the client's frames to the setjmp
+// frame. The recovery raised a second, unhandled exception.
+//
+// The replacement is deliberately boring:
+//   * No VEH, no setjmp/longjmp, no calling guessed addresses. The only
+//     functions ever called are the exact RVAs from WoWTranslate.ini,
+//     after the signature/bounds checks in InitializeLuaInterface().
+//   * Each call is wrapped in __try/__except (real SEH; supported by
+//     MSVC and by clang with -fms-extensions, which both build scripts
+//     use). If a configured address is wrong and faults, we log the
+//     exception code/RIP and refuse to install the bridge instead of
+//     taking the client down with us.
+//   * Guarded functions contain no C++ objects with destructors, as
+//     __try requires (MSVC C2712).
+// ---------------------------------------------------------------------------
+static DWORD g_lastGuardFaultCode = 0;
+static void* g_lastGuardFaultRip  = nullptr;
+
+static int GuardSehFilter(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord) {
+        g_lastGuardFaultCode = ep->ExceptionRecord->ExceptionCode;
+        g_lastGuardFaultRip  = ep->ExceptionRecord->ExceptionAddress;
+    }
+    // Only swallow hardware-style faults from the client call. Anything
+    // else (breakpoints, C++ exceptions, guard-page stack growth) must
+    // keep propagating so the client's own machinery still works.
+    switch (g_lastGuardFaultCode) {
+        case STATUS_ACCESS_VIOLATION:
+        case STATUS_IN_PAGE_ERROR:
+        case STATUS_ILLEGAL_INSTRUCTION:
+        case STATUS_PRIVILEGED_INSTRUCTION:
+        case STATUS_INTEGER_DIVIDE_BY_ZERO:
+        case STATUS_FLOAT_DIVIDE_BY_ZERO:
+        case STATUS_FLOAT_INVALID_OPERATION:
+        case STATUS_DATATYPE_MISALIGNMENT:
+            return EXCEPTION_EXECUTE_HANDLER;
+        default:
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+
+// runs `fn(L, original_GetBuildInfo, 0)` guarded; false if it faulted.
+// The second argument is always a client-native function pointer, never
+// our detour; the closure's f field is patched on the heap afterwards.
 static bool GuardedCallPushCClosure(void* L, void* fnp) {
-    if (!g_vehInstalled) return false;   // no guard -> never call
-    g_vehProbeFaulted = 0;
-    g_vehProbeActive = 1;
-    g_vehProbeOwnerTid = GetCurrentThreadId();
-    g_vehProbeJmpValid = true;
-    if (setjmp(g_vehProbeJmp) == 0) {
+    if (!L || !fnp) return false;
+    g_lastGuardFaultCode = 0;
+    __try {
         LUA_PUSHCCLOSURE fn = reinterpret_cast<LUA_PUSHCCLOSURE>(fnp);
         fn(L, p_original_GetBuildInfo, 0);
-        g_vehProbeJmpValid = false;
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
-    } else {
-        // longjmp recovery: the faulting call is unwound; the callee-saved
-        // registers and RSP are back to the setjmp point
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
+    } __except (GuardSehFilter(GetExceptionInformation())) {
         return false;
     }
-    return g_vehProbeFaulted == 0;
+    return true;
 }
+
 // guarded setfield(L, -10002, key); false if it faulted
 static bool GuardedCallSetfield(void* L, const char* key) {
-    if (!g_vehInstalled || !p_lua_setfield) return false;
-    g_vehProbeFaulted = 0;
-    g_vehProbeActive = 1;
-    g_vehProbeOwnerTid = GetCurrentThreadId();
-    g_vehProbeJmpValid = true;
-    if (setjmp(g_vehProbeJmp) == 0) {
+    if (!L || !key || !p_lua_setfield) return false;
+    g_lastGuardFaultCode = 0;
+    __try {
         p_lua_setfield(L, -10002, key);
-        g_vehProbeJmpValid = false;
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
-    } else {
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
+    } __except (GuardSehFilter(GetExceptionInformation())) {
         return false;
     }
-    return g_vehProbeFaulted == 0;
+    return true;
 }
-// runs `gettop(L)` guarded; returns -1 on fault, else the (int) result
+
+static bool GuardedCallGetfield(void* L, const char* key) {
+    if (!L || !key || !p_lua_getfield) return false;
+    g_lastGuardFaultCode = 0;
+    __try {
+        p_lua_getfield(L, -10002, key);
+    } __except (GuardSehFilter(GetExceptionInformation())) {
+        return false;
+    }
+    return true;
+}
+
+static bool GuardedCallPushNil(void* L) {
+    if (!L || !p_lua_pushnil) return false;
+    g_lastGuardFaultCode = 0;
+    __try {
+        p_lua_pushnil(L);
+    } __except (GuardSehFilter(GetExceptionInformation())) {
+        return false;
+    }
+    return true;
+}
+
+// runs `gettop(L)` guarded; returns -1 on fault, else the (int) result.
+// Main thread only: lua_State is not thread-safe, and the old init-thread
+// oracle raced the VM (and could call into a freed state on reload).
 static int GuardedCallGettop(void* L) {
-    if (!g_vehInstalled || !p_lua_gettop) return -1;
-    g_vehProbeFaulted = 0;
-    g_vehProbeActive = 1;
-    g_vehProbeOwnerTid = GetCurrentThreadId();
-    g_vehProbeJmpValid = true;
-    int n = 0;
-    if (setjmp(g_vehProbeJmp) == 0) {
+    if (!L || !p_lua_gettop) return -1;
+    g_lastGuardFaultCode = 0;
+    int n = -1;
+    __try {
         n = p_lua_gettop(L);
-        g_vehProbeJmpValid = false;
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
-    } else {
-        g_vehProbeActive = 0;
-        g_vehProbeOwnerTid = 0;
+    } __except (GuardSehFilter(GetExceptionInformation())) {
         return -1;
     }
-    return g_vehProbeFaulted ? -1 : n;
+    return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -886,27 +838,24 @@ static void* ReadTopValueClosure(void* L, uint32_t* outTopOff) {
     return nullptr;
 }
 
-// Patch every qword in [cl, cl+kClosureScanBytes) that equals oldFn to newFn.
-// Returns the number of patched fields (0 = closure not recognized). Every
-// write is verified by read-back.
+// Patch the closure's f field. Live-code evidence puts cl->c.f at +0x30
+// (luaF_newCclosure result, "mov [rax+0x30], rdi" in lua_pushcclosure).
+// The old code scanned/wrote 0x60 bytes and patched EVERY qword equal to
+// the old pointer - an out-of-bounds heap write for a 0-upvalue closure,
+// which is smaller than 0x60 bytes. Now: exactly one field, verified
+// before and after the write; anything else is rejected untouched.
+static const uint32_t kClosureFOffset = 0x30;
 static int PatchClosureFunctionFields(void* cl, void* oldFn, void* newFn,
                                       uint32_t* outOffsets, int maxOffsets) {
     if (!cl || !oldFn || !newFn) return 0;
     uint8_t* p = static_cast<uint8_t*>(cl);
-    int patched = 0;
-    for (uint32_t off = 0; off + 8 <= kClosureScanBytes; off += 8) {
-        uint64_t v = *reinterpret_cast<uint64_t*>(p + off);
-        if (v != reinterpret_cast<uint64_t>(oldFn)) continue;
-        *reinterpret_cast<uint64_t*>(p + off) = reinterpret_cast<uint64_t>(newFn);
-        // read-back verification
-        if (*reinterpret_cast<uint64_t*>(p + off)
-            != reinterpret_cast<uint64_t>(newFn)) {
-            continue;
-        }
-        if (outOffsets && patched < maxOffsets) outOffsets[patched] = off;
-        patched++;
-    }
-    return patched;
+    if (!IsValidMemoryAddress(p + kClosureFOffset + 7)) return 0;
+    uint64_t* field = reinterpret_cast<uint64_t*>(p + kClosureFOffset);
+    if (*field != reinterpret_cast<uint64_t>(oldFn)) return 0;
+    *field = reinterpret_cast<uint64_t>(newFn);
+    if (*field != reinterpret_cast<uint64_t>(newFn)) return 0;
+    if (outOffsets && maxOffsets > 0) outOffsets[0] = kClosureFOffset;
+    return 1;
 }
 
 // v0.19.10: THE GETTOP ORACLE. lua_gettop(L) is the client's own,
@@ -915,7 +864,7 @@ static int PatchClosureFunctionFields(void* cl, void* oldFn, void* newFn,
 // gettop is the real function, the result is a small non-negative
 // integer (the stack depth at rest, typically < 200). A wrong L or a
 // wrong function gives a huge/negative value or faults - all caught by
-// the VEH guard. This oracle validates the (L, gettop) PAIR before ANY
+// the SEH guard. This oracle validates the (L, gettop) PAIR before ANY
 // registration call is attempted, on the init thread, harmlessly. It is
 // ALSO re-run by every main-thread bridge pass (the stack depth is
 // stable in-world; a state the oracle rejects is never registered).
@@ -923,6 +872,8 @@ static bool ProbeGettopOracle(void* L) {
     int n = GuardedCallGettop(L);
     return n >= 0 && n < 1024;
 }
+
+static uint64_t* TopSlot(void* L, uint32_t* outTopOff);
 
 // Probe ONE lua_pushcclosure candidate.
 // v0.19.13 contract (rewritten after the 22:14:52 anti-tamper crash):
@@ -933,8 +884,7 @@ static bool ProbeGettopOracle(void* L) {
 //     pointer the client itself registers with. The 22:14 crash trap (a
 //     deliberate obfuscator div-by-zero whose rdi held the offending pointer)
 //     fired exactly because the old probe handed the candidate our detour.
-//   - the pushcclosure call is guarded (jmp_buf VEH recovery, all fatal
-//     exception classes now caught - see VehProbeHandler).
+//   - the pushcclosure call is SEH-guarded (see GuardSehFilter).
 //   - behavioral acceptance, three steps:
 //       1. gettop grows by exactly 1 (a real pushcclosure pushes);
 //       2. the pushed TValue's [+0] qword is a readable object containing
@@ -954,14 +904,81 @@ static bool ProbePushCClosure(void* L, void* candidate) {
     if (!IsExecutableAddress(candidate)) return false;
     int topBefore = GuardedCallGettop(L);
     if (topBefore < 0) return false;      // state unreadable right now
+    {
+        // Field diagnostics: which state, how deep, and the exact bytes
+        // at the candidate entry (signature check only verified 5).
+        const uint8_t* cb = static_cast<const uint8_t*>(candidate);
+        string bytes;
+        if (IsValidMemoryAddress(cb + 15)) {
+            for (int i = 0; i < 16; i++) {
+                char tmp[4];
+                snprintf(tmp, sizeof(tmp), "%02X ", cb[i]);
+                bytes += tmp;
+            }
+        }
+        LOG_INFO("pushcclosure probe: L=" + ToHex(reinterpret_cast<uint64_t>(L))
+                 + " gettop=" + to_string(topBefore)
+                 + " candidate bytes: " + bytes);
+    }
+    // Pre-test: pushnil + setfield on a junk global, step by step.
+    // If THIS faults, L or lua_setfield is wrong. If it succeeds and
+    // pushcclosure then faults, the fault is specific to the
+    // closure-creation path (e.g. the client's foreign-call trap).
+    {
+        uint64_t* ts = TopSlot(L, nullptr);
+        uint64_t saved = ts ? *ts : 0;
+        auto faultNote = [&]() {
+            return string(" fault code 0x")
+                + ToHex(static_cast<uint64_t>(g_lastGuardFaultCode))
+                + " RIP RVA 0x"
+                + ToHex(static_cast<uint64_t>(
+                      reinterpret_cast<uintptr_t>(g_lastGuardFaultRip)
+                      - reinterpret_cast<uintptr_t>(g_clientModule)));
+        };
+        bool step1 = GuardedCallPushNil(L);
+        int top1 = GuardedCallGettop(L);
+        LOG_INFO(string("pre-test: pushnil ") + (step1 ? "OK" : "FAULTED")
+                 + " gettop " + to_string(topBefore) + "->" + to_string(top1)
+                 + (step1 ? "" : faultNote()));
+        bool step2 = step1 && GuardedCallSetfield(L, "WoWTranslateProbeJunk");
+        int top2 = GuardedCallGettop(L);
+        LOG_INFO(string("pre-test: setfield ") + (step2 ? "OK" : "FAULTED")
+                 + " gettop ->" + to_string(top2)
+                 + (step2 ? "" : faultNote()));
+        if (ts && *ts != saved) *ts = saved;
+        bool preOk = step1 && step2 && top1 == topBefore + 1 && top2 == topBefore;
+        LOG_INFO(string("pushcclosure probe: pushnil+setfield pre-test ")
+                 + (preOk ? "OK (L and lua_setfield work)"
+                          : "FAILED (see step lines above)"));
+        if (!preOk) {
+            // Dump the first 0x80 bytes of the supposed lua_State as
+            // qwords so the real layout (top/base/l_G) can be identified
+            // from the log instead of guessed.
+            const uint64_t* q = static_cast<const uint64_t*>(L);
+            for (int row = 0; row < 4; row++) {
+                string line = "L dump +" + ToHex((uint64_t)(row * 0x20)) + ":";
+                for (int col = 0; col < 4; col++) {
+                    const uint64_t* slot = q + row * 4 + col;
+                    line += " " + (IsValidMemoryAddress(slot)
+                        ? ToHex(*slot) : string("<unreadable>"));
+                }
+                LOG_INFO(line);
+            }
+            return false;
+        }
+    }
     // pushcclosure half (guarded, client-side fn only)
     if (!GuardedCallPushCClosure(L, candidate)) {
         LOG_INFO("pushcclosure probe: candidate "
                  + ToHex(reinterpret_cast<uint64_t>(candidate))
                  + " FAULTED (code 0x"
-                 + ToHex(static_cast<uint64_t>(g_vehProbeFaultCode))
+                 + ToHex(static_cast<uint64_t>(g_lastGuardFaultCode))
                  + ", RIP "
-                 + ToHex(reinterpret_cast<uint64_t>(g_vehLastFaultRip))
+                 + ToHex(reinterpret_cast<uint64_t>(g_lastGuardFaultRip))
+                 + ", client RVA 0x"
+                 + ToHex(static_cast<uint64_t>(
+                       reinterpret_cast<uintptr_t>(g_lastGuardFaultRip)
+                       - reinterpret_cast<uintptr_t>(g_clientModule)))
                  + ") - rejected");
         return false;
     }
@@ -1018,9 +1035,9 @@ static bool ProbePushCClosure(void* L, void* candidate) {
                  + ToHex(reinterpret_cast<uint64_t>(candidate))
                  + " pushed+patched OK (f@" + offs
                  + ") but lua_setfield FAULTED (code 0x"
-                 + ToHex(static_cast<uint64_t>(g_vehProbeFaultCode))
+                 + ToHex(static_cast<uint64_t>(g_lastGuardFaultCode))
                  + ", RIP "
-                 + ToHex(reinterpret_cast<uint64_t>(g_vehLastFaultRip))
+                 + ToHex(reinterpret_cast<uint64_t>(g_lastGuardFaultRip))
                  + ") - rejected");
         return false;
     }
@@ -1057,68 +1074,220 @@ static uint64_t* TopSlot(void* L, uint32_t* outTopOff) {
     return nullptr;
 }
 
-// Build the ordered candidate chain: the ini pick first, then the 16-aligned
-// starts within +-0x100 of it (deduplicated, cap 32).
-static void BuildPushcclosureChain(uint64_t base, uint64_t pickRVA) {
-    g_pushcclosureChainLen = 0;
-    auto pushCand = [&](uint64_t rva) {
-        if (g_pushcclosureChainLen >= 32) return;
-        for (int i = 0; i < g_pushcclosureChainLen; i++)
-            if (g_pushcclosureChain[i] == reinterpret_cast<void*>(base + rva)) return;
-        g_pushcclosureChain[g_pushcclosureChainLen++] =
-            reinterpret_cast<void*>(base + rva);
-    };
-    pushCand(pickRVA);
-    uint64_t alignedPick = pickRVA & ~uint64_t(0xF);
-    for (uint64_t off = 0x10; off <= 0x100; off += 0x10) {
-        pushCand(alignedPick + off);
-        if (alignedPick >= off) pushCand(alignedPick - off);
+
+// ---------------------------------------------------------------------------
+// One-shot diagnostic dump: stop guessing addresses from scanner votes and
+// look at the actual bytes. Writes WoWTranslate_dump.txt next to the DLL:
+//   * 160 bytes of code at every configured lua_* / GetBuildInfo address
+//     (disassemble offline to verify each function's identity)
+//   * 0x200 bytes of the supposed lua_State as qwords
+//   * every qword in the client image equal to L (real state slot hunt)
+//   * heap hits for the GetBuildInfo native pointer (closure hunt: a
+//     CClosure's f field holds exactly that value)
+// Read-only memory access only; no client function is called here.
+// ---------------------------------------------------------------------------
+static void WriteDiagnosticDump(void* L) {
+    static volatile LONG done = 0;
+    if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+    string dllPath = GetDllPath();
+    size_t slash = dllPath.find_last_of("\\/");
+    string dir = (slash == string::npos) ? "." : dllPath.substr(0, slash);
+    string path = dir + "\\WoWTranslate_dump.txt";
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) {
+        LOG_ERROR("diagnostic dump: cannot open " + path);
+        return;
     }
+    auto hexBytes = [&](const char* name, const void* addr, size_t len) {
+        out << name << " @ " << ToHex(reinterpret_cast<uint64_t>(addr))
+            << " RVA 0x" << ToHex(static_cast<uint64_t>(
+                   reinterpret_cast<uintptr_t>(addr)
+                   - reinterpret_cast<uintptr_t>(g_clientModule))) << "\n";
+        const uint8_t* b = static_cast<const uint8_t*>(addr);
+        for (size_t i = 0; i < len; i += 16) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "  +%03zx:", i);
+            for (size_t j = 0; j < 16 && i + j < len; j++) {
+                if (IsValidMemoryAddress(b + i + j))
+                    n += snprintf(line + n, sizeof(line) - n, " %02X", b[i + j]);
+                else
+                    n += snprintf(line + n, sizeof(line) - n, " ??");
+            }
+            out << line << "\n";
+        }
+    };
+    struct NamedAddr { const char* name; const void* addr; };
+    const NamedAddr addrs[] = {
+        {"GetBuildInfo",    reinterpret_cast<const void*>(p_GetBuildInfo)},
+        {"lua_pushstring",  reinterpret_cast<const void*>(p_lua_pushstring)},
+        {"lua_pushnumber",  reinterpret_cast<const void*>(p_lua_pushnumber)},
+        {"lua_pushboolean", reinterpret_cast<const void*>(p_lua_pushboolean)},
+        {"lua_pushnil",     reinterpret_cast<const void*>(p_lua_pushnil)},
+        {"lua_tolstring",   reinterpret_cast<const void*>(p_lua_tostring)},
+        {"lua_tonumber",    reinterpret_cast<const void*>(p_lua_tonumber)},
+        {"lua_toboolean",   reinterpret_cast<const void*>(p_lua_toboolean)},
+        {"lua_gettop",      reinterpret_cast<const void*>(p_lua_gettop)},
+        {"lua_isnumber",    reinterpret_cast<const void*>(p_lua_isnumber)},
+        {"lua_isstring",    reinterpret_cast<const void*>(p_lua_isstring)},
+        {"lua_pushcclosure",reinterpret_cast<const void*>(p_lua_pushcclosure)},
+        {"lua_setfield",    reinterpret_cast<const void*>(p_lua_setfield)},
+    };
+    for (const auto& a : addrs) hexBytes(a.name, a.addr, 160);
+
+    out << "\nlua_State candidate L=" << ToHex(reinterpret_cast<uint64_t>(L))
+        << " slot=" << ToHex(reinterpret_cast<uint64_t>(g_lua_state_slot))
+        << " RVA 0x" << ToHex(static_cast<uint64_t>(
+               reinterpret_cast<uintptr_t>(g_lua_state_slot)
+               - reinterpret_cast<uintptr_t>(g_clientModule))) << "\n";
+    const uint64_t* q = static_cast<const uint64_t*>(L);
+    for (int i = 0; i < 0x200 / 8; i += 4) {
+        out << "  L+" << ToHex((uint64_t)(i * 8)) << ":";
+        for (int c = 0; c < 4; c++) {
+            const uint64_t* slot = q + i + c;
+            out << " " << (IsValidMemoryAddress(slot) ? ToHex(*slot)
+                                                      : string("<unreadable>"));
+        }
+        out << "\n";
+    }
+
+    // Scan writable sections of the client image for qwords equal to L.
+    // (r5 VirtualQuery'd every qword of the whole image on the main
+    // thread - millions of syscalls, froze the game.)
+    out << "\nclient-image qwords == L:\n";
+    out.flush();
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_clientModule);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+            reinterpret_cast<uintptr_t>(g_clientModule) + dos->e_lfanew);
+        const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        int hits = 0;
+        for (int i = 0; i < nt->FileHeader.NumberOfSections && hits < 64; i++) {
+            if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+            const uint64_t* base = reinterpret_cast<const uint64_t*>(
+                reinterpret_cast<uintptr_t>(g_clientModule)
+                + sec[i].VirtualAddress);
+            size_t count = sec[i].Misc.VirtualSize / 8;
+            __try {
+                for (size_t j = 0; j < count && hits < 64; j++) {
+                    if (base[j] == reinterpret_cast<uint64_t>(L)) {
+                        out << "  RVA 0x"
+                            << ToHex(sec[i].VirtualAddress + j * 8) << "\n";
+                        hits++;
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                out << "  (section " << i << " unreadable partway)\n";
+            }
+        }
+        if (!hits) out << "  (none)\n";
+    }
+    out.flush();
+
+    // Scan committed private heap for the GetBuildInfo native pointer.
+    out << "\nheap qwords == GetBuildInfo native "
+        << ToHex(reinterpret_cast<uint64_t>(p_GetBuildInfo)) << ":\n";
+    {
+        int hits = 0;
+        uintptr_t addr = 0x10000;
+        MEMORY_BASIC_INFORMATION mbi;
+        while (addr < 0x7FFFFFFFFFFFULL && hits < 64 &&
+               VirtualQuery(reinterpret_cast<void*>(addr), &mbi,
+                            sizeof(mbi)) == sizeof(mbi)) {
+            uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress)
+                                  + mbi.RegionSize;
+            bool readable = mbi.State == MEM_COMMIT
+                && mbi.Type == MEM_PRIVATE
+                && mbi.RegionSize <= 512u * 1024 * 1024
+                && (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))
+                && !(mbi.Protect & PAGE_GUARD);
+            if (readable) {
+                const uint64_t* p = static_cast<const uint64_t*>(mbi.BaseAddress);
+                size_t count = mbi.RegionSize / 8;
+                __try {
+                for (size_t i = 0; i < count && hits < 64; i++) {
+                    if (p[i] == reinterpret_cast<uint64_t>(p_GetBuildInfo)) {
+                        out << "  hit " << ToHex(reinterpret_cast<uint64_t>(p + i))
+                            << " context:";
+                        for (int c = -6; c <= 6; c++) {
+                            const uint64_t* slot = p + i + c;
+                            out << " " << (IsValidMemoryAddress(slot)
+                                               ? ToHex(*slot)
+                                               : string("<?>"));
+                        }
+                        out << "\n";
+                        hits++;
+                    }
+                }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    // region changed under us; move on
+                }
+            }
+            if (regionEnd <= addr) break;
+            addr = regionEnd;
+        }
+        if (!hits) out << "  (none)\n";
+    }
+    out.close();
+
+    // Raw code region around the lua_* API cluster, for offline
+    // disassembly. r6 dump proved every configured address is the real
+    // function except lua_setfield: 0x58FE40 is lua_gettable (replaces
+    // the key on the stack with the value, top unchanged - exactly the
+    // observed pre-test behavior). The real lua_setfield/lua_settable
+    // are in this region; identify them by structure, not scanner vote.
+    {
+        const uintptr_t regionRva = 0x58D000;
+        const size_t regionLen = 0x5A0000 - regionRva;
+        const uint8_t* region = reinterpret_cast<const uint8_t*>(
+            reinterpret_cast<uintptr_t>(g_clientModule) + regionRva);
+        string binPath = dir + "\\WoWTranslate_code.bin";
+        std::ofstream bin(binPath, std::ios::binary | std::ios::trunc);
+        if (bin) {
+            __try {
+                bin.write(reinterpret_cast<const char*>(region), regionLen);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            bin.close();
+            LOG_INFO("diagnostic code region written: " + binPath
+                     + " (RVA 0x58D000..0x5A0000)");
+        }
+    }
+    LOG_INFO("diagnostic dump written: " + path);
 }
 
-// Probe the whole chain ON THE MAIN THREAD (message pump). The first
-// behavioral survivor becomes the only candidate the bridge ever calls. If a
-// candidate faulted after partially pushing, L->top is put back where it was
-// (the stack is idle here, so the slot value is exactly the pre-call top) -
-// otherwise a stale extra value would shift every later lua_call.
-static bool ProbePushCClosureChain(void* L) {
-    uint32_t topOff = 0;
-    uint64_t* topSlot = TopSlot(L, &topOff);
+// Probe the ONE configured lua_pushcclosure address, on the main thread.
+// Earlier versions called up to 32 guessed addresses around the ini pick
+// and relied on fault recovery to survive the wrong ones; that recovery
+// is what crashed the client (see the SEH guard note). A failed probe
+// now latches: we log once, restore the Lua stack top, and never retry
+// until the client restarts with a corrected ini.
+static bool ProbePushCClosureOnce(void* L) {
+    if (g_pushcclosureValid) return true;
+    // Latch per lua_State, not for the session: if the first pass ran
+    // on the glue/login state, the real in-world state (a different L)
+    // must still get its probe. Same L is never re-probed - repeatedly
+    // tripping a client trap is asking for a tamper response.
+    if (g_pushcclosureProbeFailedForL == L) return false;
+    uint64_t* topSlot = TopSlot(L, nullptr);
     uint64_t savedTop = topSlot ? *topSlot : 0;
-    void* iniPick = reinterpret_cast<void*>(p_lua_pushcclosure);
-    LOG_INFO("pushcclosure probe: " + to_string(g_pushcclosureChainLen)
-             + " candidate(s), ini pick " + ToHex(reinterpret_cast<uint64_t>(iniPick))
-             + " first (main thread " + to_string(GetCurrentThreadId()) + ")");
-    for (int i = 0; i < g_pushcclosureChainLen; i++) {
-        void* cand = g_pushcclosureChain[i];
-        if (ProbePushCClosure(L, cand)) {
-            g_pushcclosureChain[0] = cand;
-            g_pushcclosureChainLen = 1;
-            g_pushcclosureValid = true;
-            if (cand != iniPick) {
-                LOG_WARNING("pushcclosure probe: ini pick "
-                            + ToHex(reinterpret_cast<uint64_t>(iniPick))
-                            + " did not survive (wrong entry - likely an "
-                              "interior label of the real function); using "
-                              "survivor "
-                            + ToHex(reinterpret_cast<uint64_t>(cand))
-                            + " instead. Set lua_pushcclosure to that value in "
-                              "WoWTranslate.ini (ground truth for this client: "
-                              "0x58f970).");
-            }
-            return true;
-        }
-        // a rejected candidate may have left the stack unbalanced: reset it
-        if (topSlot && *topSlot != savedTop) *topSlot = savedTop;
+    void* cand = reinterpret_cast<void*>(p_lua_pushcclosure);
+    LOG_INFO("pushcclosure probe: testing configured address "
+             + ToHex(reinterpret_cast<uint64_t>(cand))
+             + " on main thread " + to_string(GetCurrentThreadId()));
+    if (ProbePushCClosure(L, cand)) {
+        g_pushcclosureFn = cand;
+        g_pushcclosureValid = true;
+        return true;
     }
-    static LONG failedLogged = 0;
-    if (InterlockedIncrement(&failedLogged) <= 2) {
-        LOG_ERROR("pushcclosure probe: no candidate survived ("
-                  + to_string(g_pushcclosureChainLen) + " probed) - wrong "
-                  "[Addresses] for this build. Bridge NOT installed (game "
-                  "runs vanilla). Ground truth for this client: "
-                  "lua_pushcclosure = 0x58f970.");
-    }
+    if (topSlot && *topSlot != savedTop) *topSlot = savedTop;
+    g_pushcclosureProbeFailedForL = L;
+    LOG_ERROR("pushcclosure probe: configured address "
+              + ToHex(reinterpret_cast<uint64_t>(cand))
+              + " failed validation for this lua_State (L="
+              + ToHex(reinterpret_cast<uint64_t>(L))
+              + "). Bridge NOT installed for this state (game runs "
+                "vanilla); a different L (world load / reload) will be "
+                "probed again.");
     return false;
 }
 
@@ -1127,37 +1296,322 @@ static bool ProbePushCClosureChain(void* L) {
 // patch the fresh closure's f field(s) on the heap, then setfield. The setfield
 // installs the PATCHED closure as the named global: from then on the client VM
 // calls cl->c.f -> our detour. Everything runs guarded; any fault unwinds via
-// the VEH jmp_buf and reports false (the pass aborts, the keeper retries).
-static bool RegisterBridgeGlobalImpl(void* L, const char* globalName, bool patchToDetour) {
-    void* fnp = g_pushcclosureValid ? g_pushcclosureChain[0]
-                                    : reinterpret_cast<void*>(p_lua_pushcclosure);
-    int topBefore = GuardedCallGettop(L);
-    if (topBefore < 0) return false;
-    if (!GuardedCallPushCClosure(L, fnp)) return false;
-    int topAfter = GuardedCallGettop(L);
-    if (topAfter != topBefore + 1) return false;   // not a real pushcclosure
-    if (patchToDetour) {
-        void* cl = ReadTopValueClosure(L, nullptr);
-        if (!cl) return false;
-        int patched = PatchClosureFunctionFields(
-            cl, reinterpret_cast<void*>(p_original_GetBuildInfo),
-            reinterpret_cast<void*>(&detoured_GetBuildInfo), nullptr, 0);
-        if (patched <= 0) return false;
+// the SEH guard and reports false (the pass aborts).
+// ---------------------------------------------------------------------------
+// Bridge installation WITHOUT lua_pushcclosure.
+//
+// Field result (r8): lua_pushcclosure itself traps with
+// STATUS_INTEGER_DIVIDE_BY_ZERO at client RVA 0x234DA66 (the obfuscator
+// region) when called from this DLL, even with the client's own
+// GetBuildInfo pointer as the function argument. Closure creation from
+// foreign code is simply not available on this client.
+//
+// So don't create a closure. The client already registered GetBuildInfo
+// as a CClosure in the globals table. Fetch it with lua_getfield
+// (verified working: same family as the now-correct lua_setfield),
+// verify its f field at +0x30 holds the original native, and patch
+// that one qword to our detour. The VM then calls the detour for every
+// GetBuildInfo() call; normal calls pass through to the original.
+// Restore patches the same qword back. No closure is created, no
+// global is replaced, nothing is left pointing into this DLL after
+// restore.
+// ---------------------------------------------------------------------------
+static void* g_patchedClosure = nullptr;
+
+// The VM validates C function pointers at call time: luaD_precall
+// (0x594C70) calls 0x11E3850 with cl->c.f, which fatals with
+// "Invalid function pointer" for any address outside the client image
+// (field crash 2026-12-20 19:03, our detour in WoWTranslate.dll).
+// So f must point inside WowClassic.exe. Use a 13-byte int3 padding
+// cave at RVA 0x590393 (verified in the dumped code region) holding
+// an absolute jump to the detour: mov rax, detour; jmp rax.
+static const uintptr_t kCaveRva = 0x590393;
+static const size_t kCaveSize = 13;
+static uint8_t g_caveOriginal[kCaveSize] = {0};
+static bool g_caveInstalled = false;
+
+static void* CaveAddress() {
+    return reinterpret_cast<uint8_t*>(g_clientModule) + kCaveRva;
+}
+
+static bool EnsureCaveInstalled() {
+    if (g_caveInstalled) return true;
+    uint8_t* cave = static_cast<uint8_t*>(CaveAddress());
+    for (size_t i = 0; i < kCaveSize; i++) {
+        if (cave[i] != 0xCC) {
+            LOG_ERROR("bridge: cave at RVA 0x" + ToHex(kCaveRva)
+                      + " is not int3 padding (byte "
+                      + ToHex(cave[i]) + ") - refusing to write");
+            return false;
+        }
+        g_caveOriginal[i] = cave[i];
     }
-    if (!GuardedCallSetfield(L, globalName)) return false;
+    uint8_t code[12];
+    code[0] = 0x48; code[1] = 0xB8;              // mov rax, imm64
+    uint64_t target = reinterpret_cast<uint64_t>(&detoured_GetBuildInfo);
+    memcpy(code + 2, &target, 8);
+    code[10] = 0xFF; code[11] = 0xE0;            // jmp rax
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(cave, kCaveSize, PAGE_EXECUTE_READWRITE,
+                        &oldProtect)) {
+        LOG_ERROR("bridge: VirtualProtect on cave failed");
+        return false;
+    }
+    memcpy(cave, code, sizeof(code));
+    DWORD dummy = 0;
+    VirtualProtect(cave, kCaveSize, oldProtect, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), cave, kCaveSize);
+    g_caveInstalled = true;
+    LOG_INFO("bridge: detour trampoline installed in client cave RVA 0x"
+             + ToHex(kCaveRva));
     return true;
 }
 
-// Restore the original native as the global (dynamic unload only - the
-// game must never call into a freed DLL). No patching: a plain client-side
-// closure wrapping the original native, exactly what the client itself
-// would register. Runs on the MAIN thread, guarded.
+static void RemoveCave() {
+    if (!g_caveInstalled) return;
+    uint8_t* cave = static_cast<uint8_t*>(CaveAddress());
+    DWORD oldProtect = 0;
+    if (VirtualProtect(cave, kCaveSize, PAGE_EXECUTE_READWRITE,
+                       &oldProtect)) {
+        memcpy(cave, g_caveOriginal, kCaveSize);
+        DWORD dummy = 0;
+        VirtualProtect(cave, kCaveSize, oldProtect, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), cave, kCaveSize);
+    }
+    g_caveInstalled = false;
+}
+
+static bool PatchExistingGetBuildInfoClosure(void* L, bool patchToDetour) {
+    uint64_t* topSlot = TopSlot(L, nullptr);
+    uint64_t savedTop = topSlot ? *topSlot : 0;
+    auto restoreTop = [&]() {
+        if (topSlot && *topSlot != savedTop) *topSlot = savedTop;
+    };
+    int topBefore = GuardedCallGettop(L);
+    if (topBefore < 0) return false;
+    if (!GuardedCallGetfield(L, "GetBuildInfo")) {
+        LOG_ERROR("bridge: lua_getfield(GetBuildInfo) faulted code 0x"
+                  + ToHex(static_cast<uint64_t>(g_lastGuardFaultCode))
+                  + " RIP RVA 0x"
+                  + ToHex(static_cast<uint64_t>(
+                        reinterpret_cast<uintptr_t>(g_lastGuardFaultRip)
+                        - reinterpret_cast<uintptr_t>(g_clientModule))));
+        restoreTop();
+        return false;
+    }
+    if (GuardedCallGettop(L) != topBefore + 1) {
+        LOG_ERROR("bridge: lua_getfield did not push exactly one value");
+        restoreTop();
+        return false;
+    }
+    void* cl = ReadTopValueClosure(L, nullptr);
+    restoreTop();
+    if (!cl) {
+        LOG_ERROR("bridge: GetBuildInfo global is not a readable closure");
+        return false;
+    }
+    uint64_t* fField = reinterpret_cast<uint64_t*>(
+        static_cast<uint8_t*>(cl) + kClosureFOffset);
+    if (!IsValidMemoryAddress(fField)) return false;
+    if (patchToDetour && !EnsureCaveInstalled()) return false;
+    void* wantOld = patchToDetour
+        ? reinterpret_cast<void*>(p_original_GetBuildInfo)
+        : CaveAddress();
+    void* wantNew = patchToDetour
+        ? CaveAddress()
+        : reinterpret_cast<void*>(p_original_GetBuildInfo);
+    if (*fField == reinterpret_cast<uint64_t>(wantNew)) {
+        g_patchedClosure = cl;
+        return true;   // already in the desired state
+    }
+    if (*fField != reinterpret_cast<uint64_t>(wantOld)) {
+        LOG_ERROR("bridge: GetBuildInfo closure f field is "
+                  + ToHex(*fField) + ", expected "
+                  + ToHex(reinterpret_cast<uint64_t>(wantOld))
+                  + " - refusing to patch");
+        return false;
+    }
+    *fField = reinterpret_cast<uint64_t>(wantNew);
+    if (*fField != reinterpret_cast<uint64_t>(wantNew)) return false;
+    g_patchedClosure = cl;
+    LOG_INFO(string("bridge: GetBuildInfo closure ")
+             + ToHex(reinterpret_cast<uint64_t>(cl))
+             + (patchToDetour ? " f patched -> detour"
+                              : " f restored -> original native"));
+    return true;
+}
+
 static bool RestoreOriginalGlobal(void* L) {
-    return RegisterBridgeGlobalImpl(L, "GetBuildInfo", false);
+    bool ok = PatchExistingGetBuildInfoClosure(L, false);
+    if (ok) RemoveCave();
+    return ok;
 }
 
 // Runs ON THE MAIN THREAD (message pump). L is re-read fresh from the
 // client global every time.
+
+// ---------------------------------------------------------------------------
+// Globals channel bridge (v0.24).
+//
+// Every closure-based route is closed on this client, proven in the field:
+//   * lua_pushcclosure traps (divide-by-zero, RVA 0x234DA66) when called
+//     from this DLL;
+//   * a foreign cl->c.f fatals at call time ("Invalid function pointer",
+//     validator RVA 0x11E3850);
+//   * code pages are a read-only MEM_MAPPED view, so no cave trampoline
+//     can be written (VirtualProtect fails, r10 log 2026-12-20).
+//
+// What works: lua_getfield / lua_setfield / lua_pushstring / lua_tolstring
+// (all verified by disassembly + field pre-tests) called on the main
+// thread from the window-proc subclass. So the bridge is three globals:
+//   WoWTranslateCmd   addon -> DLL, one command string, DLL clears it
+//   WoWTranslateState DLL -> addon, \x01-separated status fields
+//   WoWTranslatePoll  DLL -> addon, one completed result, addon clears it
+// The addon's Compat shim exposes this as the old synchronous UnitXP()
+// API using cached state + a Lua-side command queue.
+// ---------------------------------------------------------------------------
+static bool ReadGlobalString(void* L, const char* name, string& out) {
+    out.clear();
+    uint64_t* topSlot = TopSlot(L, nullptr);
+    uint64_t savedTop = topSlot ? *topSlot : 0;
+    bool ok = false;
+    if (GuardedCallGetfield(L, name)) {
+        __try {
+            if (lua_isstring(L, -1)) {
+                out = lua_tostring(L, -1);
+                ok = true;
+            }
+        } __except (GuardSehFilter(GetExceptionInformation())) {
+            ok = false;
+        }
+    }
+    if (topSlot) *topSlot = savedTop;
+    return ok;
+}
+
+static bool WriteGlobalString(void* L, const char* name,
+                              const string& value) {
+    uint64_t* topSlot = TopSlot(L, nullptr);
+    uint64_t savedTop = topSlot ? *topSlot : 0;
+    bool ok = false;
+    __try {
+        lua_pushstring(L, value);
+        ok = GuardedCallSetfield(L, name);
+    } __except (GuardSehFilter(GetExceptionInformation())) {
+        ok = false;
+    }
+    if (topSlot) *topSlot = savedTop;
+    return ok;
+}
+
+static void ClearGlobal(void* L, const char* name) {
+    uint64_t* topSlot = TopSlot(L, nullptr);
+    uint64_t savedTop = topSlot ? *topSlot : 0;
+    if (GuardedCallPushNil(L)) GuardedCallSetfield(L, name);
+    if (topSlot) *topSlot = savedTop;
+}
+
+static vector<string> SplitChannel(const string& s, size_t maxParts) {
+    vector<string> parts;
+    size_t pos = 0;
+    while (parts.size() + 1 < maxParts) {
+        size_t sep = s.find('\x01', pos);
+        if (sep == string::npos) break;
+        parts.push_back(s.substr(pos, sep - pos));
+        pos = sep + 1;
+    }
+    parts.push_back(s.substr(pos));
+    return parts;
+}
+
+static void ProcessChannelCommand(const string& cmd) {
+    auto parts = SplitChannel(cmd, 9);
+    if (parts.empty()) return;
+    const string& sub = parts[0];
+    auto arg = [&](size_t i) -> string {
+        return i < parts.size() ? parts[i] : string();
+    };
+    if (sub == "translate_async") {
+        // id, text, from, to (text may contain any bytes except \x01)
+        if (g_translator && g_translator->IsInitialized()
+            && !arg(2).empty()) {
+            g_translator->TranslateAsync(arg(1), arg(2),
+                                         arg(3).empty() ? "zh" : arg(3),
+                                         arg(4).empty() ? "en" : arg(4));
+        }
+    } else if (sub == "configure_google_free") {
+        if (!g_translator) g_translator = make_unique<TranslationClient>();
+        g_translator->ConfigureGoogleFree(arg(1));
+    } else if (sub == "configure_custom") {
+        if (!g_translator) g_translator = make_unique<TranslationClient>();
+        g_translator->ConfigureCustomHttp(
+            arg(1), arg(2),
+            arg(3).empty() ? "Authorization" : arg(3),
+            arg(4).empty() ? "Bearer" : arg(4), arg(5),
+            arg(6).empty() ? "translation" : arg(6));
+    }
+}
+
+static string BuildChannelState() {
+    const char sep = '\x01';
+    string state;
+    state += (g_translator && g_translator->IsInitialized())
+                 ? "pong" : "error|translator not initialized";
+    state += sep;
+    state += "WoWTranslate v0.24.0-1142 x64 - globals channel bridge";
+    state += sep;
+    state += g_translator ? g_translator->GetProviderStatusJson()
+                          : "{\"provider\":\"google_free\",\"configured\":true,\"ready\":false,\"endpoint\":\"\",\"lastHttpStatus\":0}";
+    state += sep;
+    state += g_translator ? g_translator->GetLastError() : "";
+    state += sep;
+    auto names = TranslationClient::GetFreeBackendNames();
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) state += "|";
+        state += names[i];
+    }
+    return state;
+}
+
+static void PollChannel() {
+    static DWORD lastPoll = 0;
+    static DWORD lastState = 0;
+    static bool announced = false;
+    DWORD now = GetTickCount();
+    if (now - lastPoll < 25) return;
+    lastPoll = now;
+    if (!g_lua_state_slot) return;
+    void* L = *reinterpret_cast<void**>(g_lua_state_slot);
+    if (!L || GuardedCallGettop(L) < 0) return;
+
+    string cmd;
+    if (ReadGlobalString(L, "WoWTranslateCmd", cmd) && !cmd.empty()) {
+        ClearGlobal(L, "WoWTranslateCmd");
+        ProcessChannelCommand(cmd);
+    }
+    string existing;
+    bool hasPoll = ReadGlobalString(L, "WoWTranslatePoll", existing)
+                   && !existing.empty();
+    if (!hasPoll && g_translator) {
+        string requestId, translation, error;
+        if (g_translator->PollResult(requestId, translation, error)) {
+            string result = error.empty()
+                ? requestId + "|ok|" + translation
+                : requestId + "|error|" + error;
+            WriteGlobalString(L, "WoWTranslatePoll", result);
+        }
+    }
+    if (now - lastState >= 500) {
+        lastState = now;
+        if (WriteGlobalString(L, "WoWTranslateState",
+                              BuildChannelState()) && !announced) {
+            announced = true;
+            LOG_INFO("Bridge registered (globals channel): "
+                     "WoWTranslateState/Cmd/Poll live on main thread");
+        }
+    }
+}
+
 static void PerformBridgePass(bool restore) {
     if (!g_lua_state_slot) return;
     void* L = *g_lua_state_slot;
@@ -1207,7 +1661,7 @@ static void PerformBridgePass(bool restore) {
         }
     }
     if (restore) {
-        if (!g_pushcclosureValid) return;   // nothing was ever swapped
+        if (!g_patchedClosure) return;   // nothing was ever swapped
         if (RestoreOriginalGlobal(L)) {
             InterlockedExchange(&g_bridgeRestoreDone, 1);
             LOG_INFO("Bridge restored: GetBuildInfo global points at the "
@@ -1219,59 +1673,8 @@ static void PerformBridgePass(bool restore) {
         }
         return;
     }
-    // v0.19.5: use the probe-validated candidate (g_pushcclosureChain[0]),
-    // never the raw ini pick.
-    //
-    // v0.19.13: the probe now runs HERE, on the main thread inside the message
-    // pump, not on the init thread. lua_pushcclosure allocates in the client's
-    // Lua heap (luaF_newCclosure, GC bookkeeping) - doing that from a foreign
-    // thread while the game may be executing Lua is a data race. The pump is
-    // the one point where the client's own state is idle.
-    if (!g_pushcclosureValid) {
-        ProbePushCClosureChain(L);
-        return;
-    }
-    // (the gettop oracle already vetted this L at the top of the pass -
-    // v0.19.11 moved it there, so the 20:49 crash class is still covered)
-    //
-    // v0.19.13 PHASE B GATE: do not swap the real global until the probe
-    // closure has been CALLED once through the client's own VM. The addon
-    // (WoWTranslate_Compat.lua) pings the "WoWTranslateProbe" global on its
-    // OnUpdate as soon as it appears; that call enters our detour (this is
-    // the first bump of g_bridgeDetourEntries) and proves end-to-end that
-    // the client VM executes a patched CClosure - the exact mechanism the
-    // real swap relies on - before anything points at the live global.
-    if (g_bridgeDetourEntries == 0) {
-        static LONG gateLogged = 0;
-        const LONG w = InterlockedIncrement(&gateLogged);
-        if (w == 1 || (w % 8) == 0) {
-            LOG_INFO("Bridge pass: waiting for the probe-call test (the "
-                     "addon must call the WoWTranslateProbe global once; "
-                     "detour entries so far: " + to_string(g_bridgeDetourEntries)
-                     + ")");
-        }
-        return;
-    }
-    if (!RegisterBridgeGlobalImpl(L, "GetBuildInfo", true)) {
-        LOG_WARNING("Bridge registration pass faulted (guarded; the game "
-                    "keeps running) - will retry on the next pass");
-        return;
-    }
-    // first successful real swap: clean up the probe global so no reachable
-    // patched closure remains besides GetBuildInfo itself
-    if (InterlockedCompareExchange(&g_probeCleanupDone, 1, 0) == 0) {
-        if (p_lua_pushnil) p_lua_pushnil(L);
-        if (!GuardedCallSetfield(L, "WoWTranslateProbe")) {
-            InterlockedExchange(&g_probeCleanupDone, 0);   // retry next pass
-        }
-    }
-    const LONG n = InterlockedIncrement(&g_bridgeRegistrations);
-    if (n <= 3 || (n % 20) == 0) {
-        LOG_INFO("Bridge registered (swap #" + to_string(n) + "): Lua global "
-                 "GetBuildInfo -> WoWTranslate handler (L="
-                 + ToHex(reinterpret_cast<uint64_t>(L)) + ", main thread "
-                 + to_string(g_bridgeMainThreadTid) + ")");
-    }
+    PollChannel();
+    return;
 }
 
 static LRESULT CALLBACK WoWTranslateBridgeWndProcW(HWND hwnd, UINT msg,
@@ -1280,6 +1683,7 @@ static LRESULT CALLBACK WoWTranslateBridgeWndProcW(HWND hwnd, UINT msg,
         PerformBridgePass(wp != 0);
         return 0;
     }
+    PollChannel();
     if (msg == WM_NCDESTROY) {
         // window is dying (client shutdown): stop posting, do nothing else
         g_bridgeWindow = nullptr;
@@ -1293,6 +1697,7 @@ static LRESULT CALLBACK WoWTranslateBridgeWndProcA(HWND hwnd, UINT msg,
         PerformBridgePass(wp != 0);
         return 0;
     }
+    PollChannel();
     if (msg == WM_NCDESTROY) {
         g_bridgeWindow = nullptr;
     }
@@ -1345,6 +1750,16 @@ static bool EnsureWindowBridge() {
     if (g_bridgeWindow && IsWindow(g_bridgeWindow)) {
         return true;    // already subclassed
     }
+    // Init thread and keeper tick can both land here; only one installs.
+    // (Double-subclassing would record our own proc as the "original"
+    // and recurse forever.)
+    static volatile LONG installing = 0;
+    if (InterlockedCompareExchange(&installing, 1, 0) != 0) return false;
+    struct InstallGuard {
+        volatile LONG* flag;
+        ~InstallGuard() { InterlockedExchange(flag, 0); }
+    } guard{&installing};
+
     if (!g_bridgeMsg) {
         g_bridgeMsg = RegisterWindowMessageW(L"WoWTranslateBridge");
         if (!g_bridgeMsg) g_bridgeMsg = WM_USER + 0x5157;    // fallback id
@@ -1352,28 +1767,37 @@ static bool EnsureWindowBridge() {
     HWND hwnd = FindClientWindow();
     if (!hwnd) return false;
 
-    g_bridgeMainThreadTid = GetWindowThreadProcessId(hwnd, nullptr);
-    if (IsWindowUnicode(hwnd)) {
-        WNDPROC prev = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
-                              reinterpret_cast<LONG_PTR>(&WoWTranslateBridgeWndProcW)));
-        if (!prev) return false;
-        g_bridgeOrigProc = prev;
-        g_bridgeWinUnicode = true;
-    } else {
-        WNDPROC prev = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrA(hwnd, GWLP_WNDPROC,
-                              reinterpret_cast<LONG_PTR>(&WoWTranslateBridgeWndProcA)));
-        if (!prev) return false;
-        g_bridgeOrigProc = prev;
-        g_bridgeWinUnicode = false;
+    const bool unicode = IsWindowUnicode(hwnd) != FALSE;
+    WNDPROC orig = reinterpret_cast<WNDPROC>(unicode
+        ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+        : GetWindowLongPtrA(hwnd, GWLP_WNDPROC));
+    if (!orig) return false;
+    if (orig == &WoWTranslateBridgeWndProcW ||
+        orig == &WoWTranslateBridgeWndProcA) {
+        g_bridgeWindow = hwnd;   // already ours
+        return true;
     }
+    // Publish orig/window BEFORE installing our proc, so a dispatch on
+    // the window thread can never call through a null original.
+    g_bridgeOrigProc = orig;
+    g_bridgeWinUnicode = unicode;
     g_bridgeWindow = hwnd;
+    g_bridgeMainThreadTid = GetWindowThreadProcessId(hwnd, nullptr);
+    LONG_PTR prev = unicode
+        ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                            reinterpret_cast<LONG_PTR>(&WoWTranslateBridgeWndProcW))
+        : SetWindowLongPtrA(hwnd, GWLP_WNDPROC,
+                            reinterpret_cast<LONG_PTR>(&WoWTranslateBridgeWndProcA));
+    if (!prev) {
+        g_bridgeWindow = nullptr;
+        g_bridgeOrigProc = nullptr;
+        return false;
+    }
     char cls[64] = {0};
     GetClassNameA(hwnd, cls, sizeof(cls) - 1);
     LOG_INFO(string("Client window subclassed: ") + ToHex(reinterpret_cast<uint64_t>(hwnd))
              + " class '" + cls + "' (owned by thread " + to_string(g_bridgeMainThreadTid)
-             + " - WoW's Lua thread); bridge registration requested");
+             + "); bridge registration requested");
     PostMessageW(hwnd, g_bridgeMsg, 0, 0);    // first pass on the next pump
     return true;
 }
@@ -1473,12 +1897,61 @@ bool InitializeLuaInterface() {
     p_lua_isstring    = reinterpret_cast<LUA_ISSTRING>(base + g_addresses.luaIsString);
     p_lua_pushcclosure = reinterpret_cast<LUA_PUSHCCLOSURE>(base + g_addresses.luaPushCclosure);
     p_lua_setfield     = reinterpret_cast<LUA_SETFIELD>(base + g_addresses.luaSetfield);
+    // lua_getfield: verified RVA 0x58F0E0 (disassembly 2026-12-20).
+    p_lua_getfield     = reinterpret_cast<LUA_GETFIELD>(base + 0x58F0E0);
     g_lua_state_slot   = reinterpret_cast<void**>(base + g_addresses.luaStatePtr);
 
     LOG_INFO("GetBuildInfo native      : " + ToHex(reinterpret_cast<uint64_t>(p_GetBuildInfo)));
     LOG_INFO("lua_pushcclosure         : " + ToHex(reinterpret_cast<uint64_t>(p_lua_pushcclosure)));
     LOG_INFO("lua_setfield             : " + ToHex(reinterpret_cast<uint64_t>(p_lua_setfield)));
     LOG_INFO("lua_State* global slot   : " + ToHex(reinterpret_cast<uint64_t>(g_lua_state_slot)));
+
+    // Every RVA must land inside the client image. A typo'd or stale ini
+    // (or an absolute VA pasted where an RVA belongs) otherwise becomes
+    // a call/dereference of arbitrary memory.
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        uint32_t imageSize = 0;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+                base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE)
+                imageSize = nt->OptionalHeader.SizeOfImage;
+        }
+        const uint64_t rvas[] = {
+            g_addresses.getBuildInfo, g_addresses.luaPushString,
+            g_addresses.luaPushNumber, g_addresses.luaPushBoolean,
+            g_addresses.luaPushNil, g_addresses.luaToString,
+            g_addresses.luaToNumber, g_addresses.luaToBoolean,
+            g_addresses.luaGetTop, g_addresses.luaIsNumber,
+            g_addresses.luaIsString, g_addresses.luaPushCclosure,
+            g_addresses.luaSetfield, g_addresses.luaStatePtr,
+        };
+        for (uint64_t rva : rvas) {
+            if (!imageSize || rva >= imageSize) {
+                LOG_ERROR("An [Addresses] RVA (" + ToHex(rva) + ") lies "
+                          "outside the client image (size "
+                          + ToHex(imageSize) + ") - wrong ini for this "
+                          "build. Bridge NOT installed.");
+                return false;
+            }
+        }
+        // Signature check for the one function whose identity caused
+        // repeated crashes: lua_pushcclosure at 0x58f970 on
+        // 1.14.2.42597 starts with "mov [rsp+8], rbx" (48 89 5C 24 08).
+        // The interior label 0x58f9f0 that earlier versions called does
+        // not. If the bytes don't match, refuse rather than call it.
+        static const uint8_t kPushCClosureSig[] = {0x48,0x89,0x5C,0x24,0x08};
+        const uint8_t* pc = reinterpret_cast<const uint8_t*>(p_lua_pushcclosure);
+        if (!IsValidMemoryAddress(pc + sizeof(kPushCClosureSig) - 1) ||
+            memcmp(pc, kPushCClosureSig, sizeof(kPushCClosureSig)) != 0) {
+            LOG_ERROR("lua_pushcclosure signature mismatch at "
+                      + ToHex(reinterpret_cast<uint64_t>(pc))
+                      + " - refusing to call it. Check [Addresses] "
+                        "(expected 0x58f970 for 1.14.2.42597).");
+            return false;
+        }
+    }
 
     // Validate the entry points the bridge will actually call are committed
     // executable memory (rejects wrong [Addresses] for this build before
@@ -1550,86 +2023,31 @@ bool InitializeLuaInterface() {
             }
         }
     }
-    // v0.19.11: install the VEH guard BEFORE the wait loop, not after it.
-    // Every lua_* call from here on (the oracle in the loop, the probes
-    // below, the main-thread passes) is guarded (see VehProbeHandler).
-    {
-        g_vehHandle = AddVectoredExceptionHandler(1, &VehProbeHandler);
-        g_vehInstalled = (g_vehHandle != nullptr);
-        LOG_INFO(string("VEH guard: ")
-                 + (g_vehInstalled ? "installed (all lua_* calls probed "
-                                    "safely; faults never reach the client)"
-                                  : "NOT installed - REFUSING to call any "
-                                    "lua_* function (the game runs vanilla)"));
-        if (!g_vehInstalled) return false;
-    }
-    // v0.19.6 kept the 10-minute retry: injected at the login screen, the
-    // slot first holds the glue-screen pointer; the real in-game state
-    // appears only when the world loads. v0.19.11 acquires on the oracle:
-    // a non-null slot whose gettop is a plausible stack depth.
-    void* L = nullptr;
-    bool structuralOk = false;
+    // Wait for the client to fill the lua_State slot. This thread only
+    // READS the slot; it never calls into Lua. The old code ran the
+    // gettop oracle here every 250 ms, racing the VM and risking a call
+    // into a state freed by reload/logout. Validation (gettop oracle,
+    // pushcclosure probe, registration) happens exclusively on the
+    // client's main thread in PerformBridgePass, via the window subclass
+    // below; the keeper tick re-requests a pass every 15 s, so injecting
+    // at the login screen still arms once the world loads.
     for (int attempt = 1;; attempt++) {
-        L = *g_lua_state_slot;
-        if (L && ProbeGettopOracle(L)) {
-            structuralOk = LooksLikeLuaState(L);   // diagnostic only
-            break;
-        }
+        if (*g_lua_state_slot) break;
         if (attempt >= 2400) {   // 250 ms x 2400 = 10 minutes
-            LOG_ERROR("The client's lua_State* global never produced a "
-                      "plausible gettop within 10 minutes (login screen "
-                      "never left? wrong lua_state_ptr or lua_gettop RVA?) "
-                      "- Bridge NOT installed (game runs vanilla). If you "
-                      "were still at the login screen, log into the world "
-                      "and re-inject.");
+            LOG_ERROR("The client's lua_State* global stayed null for "
+                      "10 minutes (wrong lua_state_ptr RVA?) - bridge NOT "
+                      "installed (game runs vanilla).");
             return false;
         }
         if ((attempt % 40) == 0) {
-            LOG_INFO("Waiting for the client to create its in-game Lua state "
-                     "(" + to_string(attempt / 4) + " s; a login-screen "
-                     "injection is fine - the bridge arms once the world "
-                     "loads)...");
+            LOG_INFO("Waiting for the client to create its Lua state ("
+                     + to_string(attempt / 4) + " s)...");
         }
         Sleep(250);
     }
-    LOG_INFO("gettop oracle OK: lua_gettop(L) = "
-             + to_string(GuardedCallGettop(L))
-             + " (a plausible stack depth - the (L, gettop) pair is "
-               "validated before any registration call)");
-    LOG_INFO("lua_State* acquired from the client global: "
-             + ToHex(reinterpret_cast<uint64_t>(L))
-             + string(g_lastLWasMainThread ? " (main-thread backlink OK)"
-                                           : " (WARNING: L->l_G->main_thread "
-                                             "backlink FAILED - coroutine or "
-                                             "unusual state; if commands do "
-                                             "not arrive, capture this log)"));
+    LOG_INFO("lua_State slot is populated; bridge validation will run "
+             "on the client main thread");
 
-    // v0.19.5: probe the pushcclosure candidate chain BEFORE any bridge
-    // installation. The ini pick goes first, then the 16-aligned starts in
-    // the +-0x100 window around it (the same structural window RtScan's gap
-    // enumerator scores). v0.19.12: cap raised 16 -> 32.
-    //
-    // v0.19.13 GROUND TRUTH (decrypted live bytes from the 2026-12-19 crash
-    // dumps): the REAL lua_pushcclosure entry is 0x58f970 - the witness pick
-    // was correct all along; the "false start" verdict came from a misaligned
-    // decode of the obfuscator's junk padding before it. 0x58f9f0 is an
-    // interior loop label (the upvalue-copy loop) and must never be called
-    // as an entry. The crash class is different too: the client's
-    // closure-creation path VALIDATES the function pointer it is handed
-    // (the trap's rdi held the offending foreign pointer), so the probe no
-    // longer passes our detour into any candidate - it passes the client's
-    // own GetBuildInfo native and patches the fresh closure's f field on the
-    // heap afterwards (see PatchClosureFunctionFields). Each candidate is
-    // guarded on THIS init thread (jmp_buf VEH recovery, all fatal exception
-    // classes caught); the first survivor becomes chain slot 0 and the only
-    // candidate the main-thread bridge pass ever calls. A fault here is
-    // caught and logged, never a client crash.
-    {
-        BuildPushcclosureChain(base, g_addresses.luaPushCclosure);
-        LOG_INFO("pushcclosure candidate chain built (" + to_string(g_pushcclosureChainLen)
-                 + " entries, ini pick first) - probed on the MAIN thread by the "
-                   "first bridge pass (see PerformBridgePass)");
-    }
     // Subclass the client's window and request the first registration pass.
     // The main thread executes it during its next message pump.
     if (!EnsureWindowBridge()) {
@@ -1685,20 +2103,6 @@ void CleanupLuaInterface(bool processExiting) {
     }
 
     p_original_GetBuildInfo = nullptr;
-
-    // v0.19.13: on a dynamic FreeLibrary unload the handler code would be
-    // freed with the DLL - remove the VEH before that can happen. On process
-    // exit everything is torn down together, leaving it is fine (and the
-    // cleanup runs while other threads may still fault).
-    if (!processExiting && g_vehInstalled && g_vehHandle) {
-        RemoveVectoredExceptionHandler(g_vehHandle);
-        g_vehHandle = nullptr;
-        g_vehInstalled = false;
-        g_vehProbeActive = 0;
-        g_vehProbeJmpValid = false;
-        g_vehProbeOwnerTid = 0;
-        LOG_INFO("VEH guard removed");
-    }
 
     if (!g_initialized) {
         return;
